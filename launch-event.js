@@ -11,43 +11,70 @@ function isOutside(address) {
   return INTERNAL_DOMAINS.toLowerCase().split(/[\s,]+/).indexOf(domain) === -1;
 }
 
+var GIVE_UP_MS = 5000; // Outlook waits on this handler, so it must always answer
+
 function onMessageSendHandler(event) {
-  var item = Office.context.mailbox.item;
+  var answered = false;
+  var finish = function (options) {
+    if (answered) return;
+    answered = true;
+    try {
+      event.completed(options);
+    } catch (e) {
+      // Nothing more can be done: Outlook offers Send Anyway after its own wait.
+    }
+  };
+  // Anything that fails or is slow lets the email go: the reminder must never hold it up.
   var allow = function () {
-    event.completed({ allowEvent: true });
+    finish({ allowEvent: true });
   };
   var remind = function () {
-    event.completed({
+    var options = {
       allowEvent: false,
       errorMessage: "This email has no job number in the subject. Add one, or send it anyway if it isn't about a job.",
-      cancelLabel: "Add job number", // 20 characters at most
-      commandId: "composeButton", // the button in the manifest that opens the pane
-    });
+    };
+    // The button that opens the pane needs Mailbox 1.14. Older versions show only the standard buttons.
+    if (Office.context.requirements && Office.context.requirements.isSetSupported("Mailbox", "1.14")) {
+      options.cancelLabel = "Add job number"; // 20 characters at most
+      options.commandId = "composeButton"; // the button in the manifest that opens the pane
+    }
+    finish(options);
   };
-  // Anything that can't be read lets the email go: the reminder must never hold it up.
   var read = function (field, next) {
+    if (!field || typeof field.getAsync !== "function") return allow();
     field.getAsync(function (result) {
-      if (result.status !== Office.AsyncResultStatus.Succeeded) return allow();
-      next(result.value);
+      try {
+        if (!result || result.status !== Office.AsyncResultStatus.Succeeded) return allow();
+        next(result.value);
+      } catch (e) {
+        allow();
+      }
     });
   };
 
-  if (REMINDER !== "all" && REMINDER !== "external") return allow();
-  read(item.subject, function (subject) {
-    if (JOB_NUMBER.test(subject)) return allow();
-    if (REMINDER === "all") return remind();
-    read(item.to, function (to) {
-      read(item.cc, function (cc) {
-        read(item.bcc, function (bcc) {
-          var outside = to.concat(cc, bcc).some(function (person) {
-            return isOutside(person.emailAddress);
+  if (typeof setTimeout === "function") setTimeout(allow, GIVE_UP_MS);
+  try {
+    if (REMINDER !== "all" && REMINDER !== "external") return allow();
+    var item = Office.context.mailbox.item;
+    read(item.subject, function (subject) {
+      if (JOB_NUMBER.test(subject || "")) return allow();
+      if (REMINDER === "all") return remind();
+      read(item.to, function (to) {
+        read(item.cc, function (cc) {
+          read(item.bcc, function (bcc) {
+            var everyone = [].concat(to || [], cc || [], bcc || []);
+            var outside = everyone.some(function (person) {
+              return isOutside(person && person.emailAddress);
+            });
+            if (outside) remind();
+            else allow();
           });
-          if (outside) remind();
-          else allow();
         });
       });
     });
-  });
+  } catch (e) {
+    allow();
+  }
 }
 
 Office.actions.associate("onMessageSendHandler", onMessageSendHandler);
